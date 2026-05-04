@@ -1,0 +1,273 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Brawl Stars - Power Level Edition</title>
+    <style>
+        body { margin: 0; background: #000; overflow: hidden; font-family: 'Verdana', sans-serif; touch-action: none; }
+        canvas { display: block; cursor: crosshair; }
+        #hud { position: absolute; top: 10px; left: 50%; transform: translateX(-50%); display: flex; gap: 15px; z-index: 10; pointer-events: none; }
+        .stat-box { background: rgba(0,0,0,0.8); padding: 8px 15px; border-radius: 12px; border: 2px solid #ffce00; color: #fff; font-weight: bold; min-width: 80px; text-align: center; box-shadow: 0 4px 0 #000; }
+        #ammo-container { position: absolute; bottom: 100px; left: 50%; transform: translateX(-50%); display: flex; gap: 6px; }
+        .ammo-bar { width: 45px; height: 12px; background: rgba(0,0,0,0.5); border-radius: 6px; border: 2px solid #000; }
+        .ammo-fill { height: 100%; background: #f1c40f; width: 0%; border-radius: 4px; transition: width 0.1s; }
+    </style>
+</head>
+<body>
+
+    <div id="hud">
+        <div class="stat-box" id="brawler-name">Brawler</div>
+        <div class="stat-box" id="cubes-ui">💎 0</div>
+        <div class="stat-box" id="alive-ui">👥 6</div>
+    </div>
+
+    <div id="ammo-container">
+        <div class="ammo-bar"><div id="a1" class="ammo-fill"></div></div>
+        <div class="ammo-bar"><div id="a2" class="ammo-fill"></div></div>
+        <div class="ammo-bar"><div id="a3" class="ammo-fill"></div></div>
+    </div>
+
+    <canvas id="game"></canvas>
+
+<script>
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+canvas.width = window.innerWidth;
+canvas.height = window.innerHeight;
+
+const WORLD = 2800;
+let stormRadius = 1850;
+
+const BRAWLER_TYPES = {
+    BULL: { name: "Bull", hp: 10000, reload: 1500, range: 250, damage: 880, type: "shotgun", bullets: 5, idealDist: 0.2 },
+    COLT: { name: "Colt", hp: 6200, reload: 1250, range: 550, damage: 720, type: "burst", bullets: 6, idealDist: 0.8 },
+    SHELLY: { name: "Shelly", hp: 7800, reload: 1500, range: 380, damage: 600, type: "shotgun", bullets: 5, idealDist: 0.5 }
+};
+
+const obstacles = [];
+const bushes = [];
+const loot = [];
+const boxes = [];
+
+// --- INIZIALIZZAZIONE MAPPA ---
+function initMap() {
+    // Genera muri prima dei brawler per permettere il controllo spawn
+    for(let i=0; i<55; i++) {
+        const cx = Math.random() * (WORLD - 600) + 300;
+        const cy = Math.random() * (WORLD - 600) + 300;
+        if(!obstacles.some(o => Math.hypot(cx-o.x, cy-o.y) < 120)) {
+            obstacles.push({x: cx, y: cy, w: 80, h: 80});
+            if(Math.random() > 0.4) bushes.push({x: cx + 40, y: cy + 40, r: 70});
+        }
+    }
+    // Casse con 8500 HP
+    for(let i=0; i<15; i++) {
+        boxes.push({x: Math.random()*(WORLD-600)+300, y: Math.random()*(WORLD-600)+300, hp: 8500, maxHp: 8500});
+    }
+}
+initMap();
+
+function isInsideWall(x, y, radius) {
+    return obstacles.some(o => x + radius > o.x && x - radius < o.x + o.w && y + radius > o.y && y - radius < o.y + o.h);
+}
+
+function createBrawler(index, total, isPlayer = false) {
+    const keys = Object.keys(BRAWLER_TYPES);
+    const config = BRAWLER_TYPES[keys[Math.floor(Math.random() * keys.length)]];
+    
+    let spawnX, spawnY;
+    let attempts = 0;
+    // Spawn circolare con controllo collisione muro
+    do {
+        const angle = (index / total) * Math.PI * 2 + (attempts * 0.1);
+        const dist = WORLD * 0.4;
+        spawnX = WORLD/2 + Math.cos(angle) * dist;
+        spawnY = WORLD/2 + Math.sin(angle) * dist;
+        attempts++;
+    } while(isInsideWall(spawnX, spawnY, 25) && attempts < 100);
+
+    return {
+        ...config,
+        baseHp: config.hp, baseDmg: config.damage,
+        x: spawnX, y: spawnY, r: 25,
+        maxHp: config.hp, hp: config.hp, ammo: 3, 
+        lastReload: Date.now(), cubes: 0, bulletsArr: [], 
+        isHidden: false, lastShot: 0, speed: 5.5, isPlayer,
+        spawnTime: Date.now(), lastDamageTime: 0, healTimer: 0
+    };
+}
+
+const totalPlayers = 6;
+const player = createBrawler(0, totalPlayers, true);
+const bots = Array.from({length: 5}, (_, i) => createBrawler(i + 1, totalPlayers));
+document.getElementById('brawler-name').innerText = player.name;
+
+function shootAction(ent) {
+    if(ent.ammo < 1 || ent.hp <= 0 || Date.now() - ent.spawnTime < 3000) return;
+    ent.ammo--; ent.isHidden = false; ent.lastReload = Date.now();
+    const targetX = ent.isPlayer ? (mouseX - canvas.width/2 + ent.x) : (ent.target?.x || ent.x);
+    const targetY = ent.isPlayer ? (mouseY - canvas.height/2 + ent.y) : (ent.target?.y || ent.y);
+    const ang = Math.atan2(targetY - ent.y, targetX - ent.x);
+    // Danno calcolato: base + 10% per ogni cubo
+    const currentDmg = ent.baseDmg * (1 + (ent.cubes * 0.1));
+
+    if(ent.type === "shotgun") {
+        for(let i=-2; i<=2; i++) spawnBullet(ent, ang + i*0.2, currentDmg);
+    } else {
+        for(let i=0; i<ent.bullets; i++) setTimeout(() => { if(ent.hp>0) spawnBullet(ent, ang, currentDmg); }, i*80);
+    }
+}
+
+function spawnBullet(ent, angle, dmg) {
+    ent.bulletsArr.push({ x: ent.x, y: ent.y, vx: Math.cos(angle)*16, vy: Math.sin(angle)*16, d: 0, maxD: ent.range, dmg: dmg });
+}
+
+const keys = {};
+window.onkeydown = e => keys[e.key.toLowerCase()] = true;
+window.onkeyup = e => keys[e.key.toLowerCase()] = false;
+let mouseX = 0, mouseY = 0;
+window.onmousemove = e => { mouseX = e.clientX; mouseY = e.clientY; };
+window.onmousedown = () => shootAction(player);
+
+function update() {
+    [player, ...bots].forEach(ent => {
+        if(ent.hp <= 0) return;
+
+        // --- REGEN LOGIC ---
+        if (Date.now() - ent.lastDamageTime > 2500 && ent.hp < ent.maxHp) {
+            ent.healTimer += 16.6; 
+            if (ent.healTimer >= 500) {
+                ent.hp = Math.min(ent.hp + (ent.maxHp * 0.10), ent.maxHp);
+                ent.healTimer = 0;
+            }
+        }
+
+        if(ent.ammo < 3 && Date.now() - ent.lastReload > ent.reload) { ent.ammo++; ent.lastReload = Date.now(); }
+
+        // IA & MOVIMENTO (Invariati, con GameSense)
+        if(ent.isPlayer) {
+            let nx = ent.x, ny = ent.y;
+            if(keys['w']) ny -= ent.speed; if(keys['s']) ny += ent.speed;
+            if(keys['a']) nx -= ent.speed; if(keys['d']) nx += ent.speed;
+            if(!isInsideWall(nx, ent.y, 20)) ent.x = nx;
+            if(!isInsideWall(ent.x, ny, 20)) ent.y = ny;
+        } else {
+            let targets = [player, ...bots.filter(b => b !== ent && b.hp > 0)];
+            let closest = null, minDist = 1000;
+            targets.forEach(t => { 
+                let d = Math.hypot(ent.x - t.x, ent.y - t.y);
+                if(d < minDist && !t.isHidden) { minDist = d; closest = t; }
+            });
+            if(closest) {
+                ent.target = closest;
+                const ang = Math.atan2(closest.y - ent.y, closest.x - ent.x);
+                const ideal = ent.range * ent.idealDist;
+                let dir = (ent.hp < ent.maxHp * 0.4) ? -1 : (minDist > ideal + 50 ? 1 : (minDist < ideal - 50 ? -1 : 0));
+                if(dir !== 0) {
+                    let mx = ent.x + Math.cos(ang) * ent.speed * 0.8 * dir;
+                    let my = ent.y + Math.sin(ang) * ent.speed * 0.8 * dir;
+                    if(!isInsideWall(mx, my, 20)) { ent.x = mx; ent.y = my; }
+                }
+                if(Date.now() - ent.lastShot > 1500 && minDist < ent.range) { shootAction(ent); ent.lastShot = Date.now(); }
+            }
+        }
+
+        ent.isHidden = bushes.some(b => Math.hypot(ent.x - b.x, ent.y - b.y) < b.r);
+
+        // Proiettili e Collisioni
+        ent.bulletsArr.forEach((b, bi) => {
+            b.x += b.vx; b.y += b.vy; b.d += 16;
+            let hit = false;
+            if(isInsideWall(b.x, b.y, 5)) hit = true;
+            [player, ...bots].forEach(t => {
+                if(t !== ent && t.hp > 0 && Math.hypot(b.x-t.x, b.y-t.y) < 30) {
+                    if(Date.now() - t.spawnTime > 3000) {
+                        t.hp -= b.dmg; t.lastDamageTime = Date.now();
+                        if(t.hp <= 0) for(let i=0; i<2; i++) loot.push({x: t.x+Math.random()*30, y: t.y+Math.random()*30});
+                    }
+                    hit = true;
+                }
+            });
+            boxes.forEach(box => {
+                if(box.hp > 0 && Math.hypot(b.x-box.x, b.y-box.y) < 45) { box.hp -= b.dmg; hit = true; if(box.hp <= 0) loot.push({x: box.x, y: box.y}); }
+            });
+            if(hit || b.d > b.maxD) ent.bulletsArr.splice(bi, 1);
+        });
+
+        if(Math.hypot(ent.x - WORLD/2, ent.y - WORLD/2) > stormRadius) { ent.hp -= 10; ent.lastDamageTime = Date.now(); }
+    });
+
+    // Raccolta Cubi: +10% vita e danno
+    loot.forEach((l, li) => {
+        const target = [player, ...bots].find(b => Math.hypot(b.x - l.x, b.y - l.y) < 45 && b.hp > 0);
+        if(target) {
+            target.cubes++;
+            const oldMax = target.maxHp;
+            target.maxHp = target.baseHp * (1 + (target.cubes * 0.1));
+            target.hp += (target.maxHp - oldMax); // Cura il brawler dell'ammontare di vita extra guadagnata
+            loot.splice(li, 1);
+        }
+    });
+
+    stormRadius -= 0.18;
+    document.getElementById('cubes-ui').innerText = `💎 ${player.cubes}`;
+    document.getElementById('alive-ui').innerText = `👥 ${bots.filter(b=>b.hp>0).length + (player.hp>0?1:0)}`;
+    for(let i=1; i<=3; i++) {
+        const f = document.getElementById(`a${i}`);
+        f.style.width = player.ammo >= i ? "100%" : (player.ammo === i-1 ? ((Date.now()-player.lastReload)/player.reload*100)+"%" : "0%");
+    }
+}
+
+function draw() {
+    ctx.clearRect(0,0, canvas.width, canvas.height);
+    ctx.save(); ctx.translate(canvas.width/2 - player.x, canvas.height/2 - player.y);
+
+    // Pavimento
+    ctx.fillStyle = "#e67e22"; ctx.fillRect(0,0,WORLD,WORLD);
+    
+    // Tempesta
+    ctx.beginPath(); ctx.arc(WORLD/2, WORLD/2, stormRadius, 0, Math.PI*2);
+    ctx.lineWidth = 2000; ctx.strokeStyle = "rgba(142, 68, 173, 0.4)"; ctx.stroke();
+
+    bushes.forEach(b => { ctx.fillStyle = "rgba(46, 204, 113, 0.6)"; ctx.beginPath(); ctx.arc(b.x, b.y, b.r, 0, Math.PI*2); ctx.fill(); });
+    obstacles.forEach(o => { ctx.fillStyle = "#8d6e63"; ctx.fillRect(o.x, o.y, o.w, o.h); ctx.strokeStyle="#5d4037"; ctx.strokeRect(o.x, o.y, o.w, o.h); });
+    
+    boxes.forEach(b => { 
+        if(b.hp>0) { 
+            ctx.fillStyle = "#f39c12"; ctx.fillRect(b.x-30, b.y-30, 60, 60);
+            ctx.fillStyle = "white"; ctx.font = "12px Arial"; ctx.fillText(Math.ceil(b.hp), b.x, b.y-40);
+        }
+    });
+
+    loot.forEach(l => { ctx.fillStyle = "#00f2ff"; ctx.beginPath(); ctx.arc(l.x, l.y, 10, 0, Math.PI*2); ctx.fill(); });
+
+    [player, ...bots].forEach(e => {
+        if(e.hp <= 0) return;
+        if(!e.isPlayer && e.isHidden && Math.hypot(e.x-player.x, e.y-player.y) > 250) return;
+        ctx.globalAlpha = e.isHidden ? 0.4 : 1;
+        
+        if(Date.now() - e.spawnTime < 3000) { ctx.beginPath(); ctx.arc(e.x, e.y, 40, 0, Math.PI*2); ctx.strokeStyle = "#00d2ff"; ctx.lineWidth=3; ctx.stroke(); }
+
+        ctx.fillStyle = e.isPlayer ? "#00a8ff" : "#e84118";
+        ctx.beginPath(); ctx.arc(e.x, e.y, e.r, 0, Math.PI*2); ctx.fill();
+        
+        ctx.fillStyle = "#fff"; ctx.font = "bold 14px Arial"; ctx.textAlign="center";
+        ctx.fillText(`${e.name} [💎${e.cubes}]`, e.x, e.y - 70);
+        ctx.fillStyle = "#2c3e50"; ctx.fillRect(e.x-40, e.y-55, 80, 8);
+        ctx.fillStyle = (Date.now()-e.lastDamageTime > 2500) ? "#fff" : "#4cd137";
+        ctx.fillRect(e.x-40, e.y-55, (e.hp/e.maxHp)*80, 8);
+        
+        ctx.fillStyle = "#f1c40f";
+        e.bulletsArr.forEach(b => { ctx.beginPath(); ctx.arc(b.x, b.y, 6, 0, Math.PI*2); ctx.fill(); });
+        ctx.globalAlpha = 1;
+    });
+
+    ctx.restore();
+    if(player.hp > 0) { update(); requestAnimationFrame(draw); }
+    else { ctx.fillStyle = "white"; ctx.font = "50px Arial"; ctx.textAlign="center"; ctx.fillText("GAME OVER", canvas.width/2, canvas.height/2); }
+}
+draw();
+</script>
+</body>
+</html>
